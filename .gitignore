@@ -1,0 +1,19 @@
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+*.pyc
+__pycache__/
+
+# 日志与环境配置
+venv/
+.venv/
+*.log
+.env
+.env.local
+
+# 系统与编辑器文件
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
