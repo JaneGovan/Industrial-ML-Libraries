@@ -5,7 +5,7 @@ import joblib
 import json
 from typing import Optional, Literal
 from pathlib import Path
-from models.model_base import ModelABC
+from models.model_base import ModelABC, dump_joblib, onnx_model_stems, export_dir
 from utils.data_loader import fold_out_cross_validation
 from sklearn.metrics import (
     mean_absolute_error, 
@@ -102,6 +102,8 @@ class GPRModel(ModelABC):
             "task_type": self._task_type,
             "num_features": self._num_features,
             "num_labels": self._num_labels,
+            "features": self.feature_names,
+            "labels": self.label_names,
             "model": self._model,
             "model_hyparams": self.model_params
         }
@@ -139,7 +141,8 @@ class GPRModel(ModelABC):
                 params[k] = v
         return params
 
-    def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False):
+    def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
+        features, labels = self._record_variable_names(x_train, y_train, features, labels)
         if y_train.ndim == 1:
             y_train = y_train.reshape(-1, 1)
         if not self._fitted:
@@ -239,36 +242,39 @@ class GPRModel(ModelABC):
                 import traceback
                 print(traceback.format_exc())
     
-    def save_model(self, model_path: Optional[Path | str] = None, type: Literal["joblib", "onnx"]="joblib", is_clean_old: bool=False, lifecycle: int=3600):
+    def save_model(self, model_path: Optional[Path | str] = None, type: Literal["joblib", "onnx"]="joblib", is_clean_old: bool=False, lifecycle: int=3600, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         if not self._fitted:
             raise RuntimeError("Model has not been trained.")
         if type not in {"joblib", "onnx"}:
             raise ValueError('Model files are supported only in "ONNX" and "Joblib" formats.')
+        features, labels = self._variable_names_for_save(features, labels)
         if not model_path:
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'gpr.{type}.{timestamp}')
         if type == "joblib":
-            joblib.dump(self.model_info, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
         else:
-            model_path.mkdir(parents=True, exist_ok=True)
-            model_config_path = model_path / Path(f'model_config.json')
-            model_config = {
-                "model_name": "GPR",
-                "task_type": self._task_type,
-                "n_features": self._num_features,
-                "n_labels": self._num_labels,
-                "combination": False,
-                "model": "gpr.onnx"
-            }
-            with open(model_config_path, 'w', encoding='utf-8') as f:
-                json.dump(model_config, f, indent=2, ensure_ascii=False)
-            initial_type =[
-                ('input', FloatTensorType([None, self._num_features]))
-            ]
-            mix_model_path = model_path / Path('gpr.onnx')
-            onx = convert_sklearn(self._model, initial_types=initial_type)
-            with open(mix_model_path, "wb") as f:
-                f.write(onx.SerializeToString())
+            with export_dir(model_path) as model_path:
+                model_config_path = model_path / Path(f'model_config.json')
+                model_config = {
+                    "model_name": "GPR",
+                    "task_type": self._task_type,
+                    "n_features": self._num_features,
+                    "n_labels": self._num_labels,
+                    "features": features,
+                    "labels": labels,
+                    "combination": False,
+                    "model": "gpr.onnx"
+                }
+                initial_type =[
+                    ('input', FloatTensorType([None, self._num_features]))
+                ]
+                mix_model_path = model_path / Path('gpr.onnx')
+                onx = convert_sklearn(self._model, initial_types=initial_type, name="gpr")
+                with open(mix_model_path, "wb") as f:
+                    f.write(onx.SerializeToString())
+                with open(model_config_path, 'w', encoding='utf-8') as f:
+                    json.dump(model_config, f, indent=2, ensure_ascii=False)
         if is_clean_old:
             self._clean_old_model(type=type, lifecycle=lifecycle)
 
@@ -281,6 +287,7 @@ class GPRModel(ModelABC):
             self._fitted = model_info["is_fitted"]
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
+            self._load_variable_names(model_info)
             self._model = model_info["model"]
             self.model_params = model_info["model_hyparams"]
             self._task_type = model_info["task_type"]
@@ -348,6 +355,8 @@ class GPCModel(ModelABC):
             "is_fitted": self._fitted,
             "num_features": self._num_features,
             "num_labels": self._num_labels,
+            "features": self.feature_names,
+            "labels": self.label_names,
             "num_classes": self._num_classes,
             "task_type": self._task_type,
             "model_targets": [i["model"] for i in self._models] if self._fitted else [],
@@ -456,7 +465,8 @@ class GPCModel(ModelABC):
         else:
             raise ValueError("The training data labels is None.")
     
-    def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False):
+    def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
+        features, labels = self._record_variable_names(x_train, y_train, features, labels)
         if y_train.ndim == 1:
             y_train = y_train.reshape(-1, 1)
         if not self._fitted:
@@ -615,51 +625,53 @@ class GPCModel(ModelABC):
                 import traceback
                 print(traceback.format_exc())
     
-    def save_model(self, model_path: Optional[Path | str] = None, type: Literal["joblib", "onnx"]="joblib", is_clean_old: bool=False, lifecycle: int=3600):
+    def save_model(self, model_path: Optional[Path | str] = None, type: Literal["joblib", "onnx"]="joblib", is_clean_old: bool=False, lifecycle: int=3600, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         if not self._fitted:
             raise RuntimeError("Model has not been trained.")
         if type not in {"joblib", "onnx"}:
             raise ValueError('Model files are supported only in "ONNX" and "Joblib" formats.')
+        features, labels = self._variable_names_for_save(features, labels)
         if not model_path:
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'gpc.{type}.{timestamp}')
         if type == "joblib":
-            joblib.dump(self.model_info, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
         else:
             if self._task_type not in {'binary_classification', 'multi_label_binary_classification'}:
                 raise NotImplementedError(f'Only binary classification is iplemented; {self._task_type} is not supported for conversion to ONNX.')
-            model_path.mkdir(parents=True, exist_ok=True)
-            model_config_path = model_path / Path(f'model_config.json')
-            model_config = {
-                "model_name": "GPC",
-                "task_type": self._task_type,
-                "n_features": self._num_features,
-                "n_labels": self._num_labels,
-                "n_classes": self._num_classes,
-                "combination": True if self._task_type in {'multi_label_multi_classification', 'multi_label_binary_classification'} else False
-            }
-            if model_config['combination']:
-                model_config['models'] = [
-                    f"gpc_target_{tag_id}.onnx" for tag_id in range(self._num_labels)
+            with export_dir(model_path) as model_path:
+                model_config_path = model_path / Path(f'model_config.json')
+                model_config = {
+                    "model_name": "GPC",
+                    "task_type": self._task_type,
+                    "n_features": self._num_features,
+                    "n_labels": self._num_labels,
+                    "features": features,
+                    "labels": labels,
+                    "n_classes": self._num_classes,
+                    "combination": True if self._task_type in {'multi_label_multi_classification', 'multi_label_binary_classification'} else False
+                }
+                onnx_target_stems = onnx_model_stems("gpc", labels)
+                if model_config['combination']:
+                    model_config['models'] = [f"{stem}.onnx" for stem in onnx_target_stems]
+                else:
+                    model_config['model'] = "gpc.onnx"
+                initial_type =[
+                    ('input', FloatTensorType([None, self._num_features]))
                 ]
-            else:
-                model_config['model'] = "gpc.onnx"
-            with open(model_config_path, 'w', encoding='utf-8') as f:
-                json.dump(model_config, f, indent=2, ensure_ascii=False)
-            initial_type =[
-                ('input', FloatTensorType([None, self._num_features]))
-            ]
-            if self._task_type in {'multi_label_multi_classification', 'multi_label_binary_classification'}:
-                for target_id in range(self._num_labels):
-                    onx = convert_sklearn(self._models[target_id]['model'], initial_types=initial_type)
-                    target_model_path = model_path / Path(f'gpc_target_{target_id}.onnx')
-                    with open(target_model_path, "wb") as f:
+                if self._task_type in {'multi_label_multi_classification', 'multi_label_binary_classification'}:
+                    for target_id in range(self._num_labels):
+                        onx = convert_sklearn(self._models[target_id]['model'], initial_types=initial_type, name=onnx_target_stems[target_id])
+                        target_model_path = model_path / Path(f'{onnx_target_stems[target_id]}.onnx')
+                        with open(target_model_path, "wb") as f:
+                            f.write(onx.SerializeToString())
+                else:
+                    mix_model_path = model_path / Path('gpc.onnx')
+                    onx = convert_sklearn(self._models[0]['model'], initial_types=initial_type, name="gpc")
+                    with open(mix_model_path, "wb") as f:
                         f.write(onx.SerializeToString())
-            else:
-                mix_model_path = model_path / Path('gpc.onnx')
-                onx = convert_sklearn(self._models[0]['model'], initial_types=initial_type)
-                with open(mix_model_path, "wb") as f:
-                    f.write(onx.SerializeToString())
+                with open(model_config_path, 'w', encoding='utf-8') as f:
+                    json.dump(model_config, f, indent=2, ensure_ascii=False)
         if is_clean_old:
             self._clean_old_model(type=type, lifecycle=lifecycle)
 
@@ -672,6 +684,7 @@ class GPCModel(ModelABC):
             self._fitted = model_info["is_fitted"]
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
+            self._load_variable_names(model_info)
             self._models = [{"hyparams": i, "model": j} for i, j in zip(model_info["model_hyparams_targets"], model_info["model_targets"])]
             self._num_classes = model_info["num_classes"]
             self._task_type = model_info["task_type"]
