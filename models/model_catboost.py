@@ -28,6 +28,9 @@ import numpy as np
 
 
 class CatBoostREG(ModelABC):
+
+    # 续训基于 init_model 增量学习，新数据并入历史统计量
+    supports_continue_train: bool = True
     def __init__(
         self,
         checkpoint: str | Path = Path("checkpoints/regression/CatBoost"),
@@ -124,10 +127,11 @@ class CatBoostREG(ModelABC):
             "grow_policy": grow_policy,
             "min_data_in_leaf": min_data_in_leaf,
             "allow_writing_files": allow_writing_files
-        }    
+        }
         self._models = []
         self._num_features = 0
         self._num_labels = 0
+        self._task_type = ''
         self._fitted = False
 
 
@@ -135,10 +139,12 @@ class CatBoostREG(ModelABC):
     def model_info(self):
         return {
             "is_fitted": self._fitted,
+            "task_type": self._task_type,
             "num_features": self._num_features,
             "num_labels": self._num_labels,
             "features": self.feature_names,
             "labels": self.label_names,
+            "data_stats": self._data_stats,
             "model_targets": [i["model"] for i in self._models] if self._fitted else [],
             "model_hyparams_targets": [i["hyparams"] for i in self._models] if self._fitted else []
         }
@@ -205,6 +211,7 @@ class CatBoostREG(ModelABC):
     
     def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         features, labels = self._record_variable_names(x_train, y_train, features, labels)
+        self._record_data_stats(x_train, y_train)
         if y_train.ndim == 1:
             y_train = y_train.reshape(-1, 1)
         if not self._fitted:
@@ -254,16 +261,22 @@ class CatBoostREG(ModelABC):
         else:
             new_models = []
             for target_idx in range(y_train.shape[-1]):
-                if not is_continue_train:
-                    model = CatBoostRegressor(**map_hyparams[target_idx])
+                hyparams = {**map_hyparams[target_idx], "early_stopping_rounds": None, "use_best_model": False}
+                model = CatBoostRegressor(**hyparams)
+                if is_continue_train:
+                    # CatBoost 不允许修改已训练估计器的参数，续训改用 init_model 增量训练
+                    model.fit(
+                        x_train,
+                        y_train[:, target_idx],
+                        init_model=self._models[target_idx]["model"],
+                        verbose=False
+                    )
                 else:
-                    model = self._models[target_idx]["model"]
-                model.set_params(early_stopping_rounds=None, use_best_model=False)
-                model.fit(
-                    x_train,
-                    y_train[:, target_idx],
-                    verbose=False
-                )
+                    model.fit(
+                        x_train,
+                        y_train[:, target_idx],
+                        verbose=False
+                    )
                 new_models.append({"hyparams": map_hyparams[target_idx], "model": model})
             self._models = new_models
         self._task_type = 'multi_target_regression' if y_train.shape[1] > 1 else 'single_target_regression'
@@ -304,6 +317,7 @@ class CatBoostREG(ModelABC):
             raise RuntimeError("Model has not been trained.")
         if x_test.shape[-1] != self._num_features:
             raise ValueError("The input dimensions do not match the trained model.")
+        self._warn_input_range(x_test)
         list_pred = [target_model["model"].predict(x_test) for target_model in self._models]
         y_pred = np.stack(list_pred, axis=-1)
         return y_pred
@@ -334,7 +348,8 @@ class CatBoostREG(ModelABC):
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'catboost.{type}.{timestamp}')
         if type == "joblib":
-            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels,
+                         "data_stats": self._data_stats_for_save(features, labels)}, model_path)
         else:
             with export_dir(model_path) as model_path:
                 model_config_path = model_path / Path(f'model_config.json')
@@ -345,6 +360,7 @@ class CatBoostREG(ModelABC):
                     "n_labels": self._num_labels,
                     "features": features,
                     "labels": labels,
+                    "data_stats": self._data_stats_for_save(features, labels),
                     "combination": True if self._task_type == 'multi_target_regression' else False
                 }
                 onnx_target_stems = onnx_model_stems("catboost", labels)
@@ -381,6 +397,7 @@ class CatBoostREG(ModelABC):
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
             self._load_variable_names(model_info)
+            self._load_data_stats(model_info)
             self._task_type = model_info["task_type"]
             self._models = [{"hyparams": i, "model": j} for i, j in zip(model_info["model_hyparams_targets"], model_info["model_targets"])]
         else:
@@ -388,6 +405,9 @@ class CatBoostREG(ModelABC):
 
 
 class CatBoostCLS(ModelABC):
+
+    # 续训基于 init_model 增量学习，新数据并入历史统计量
+    supports_continue_train: bool = True
     def __init__(
         self,
         checkpoint: str | Path = Path("checkpoints/classification/CatBoost"),
@@ -464,6 +484,7 @@ class CatBoostCLS(ModelABC):
             "num_labels": self._num_labels,
             "features": self.feature_names,
             "labels": self.label_names,
+            "data_stats": self._data_stats,
             "num_classes": self._num_classes,
             "model_targets": [i["model"] for i in self._models] if self._fitted else [],
             "model_hyparams_targets": [i["hyparams"] for i in self._models] if self._fitted else []
@@ -620,8 +641,11 @@ class CatBoostCLS(ModelABC):
 
     def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         features, labels = self._record_variable_names(x_train, y_train, features, labels)
+        self._record_data_stats(x_train, y_train)
         if y_train.ndim == 1:
              y_train = y_train.reshape(-1, 1)
+        cur_num_labels = y_train.shape[1]
+        cur_num_classes = [len(np.unique(y_train[:, i])) for i in range(cur_num_labels)]
         if not self._fitted:
             self._models = []
             self._num_features = 0
@@ -649,8 +673,6 @@ class CatBoostCLS(ModelABC):
             task_type = self._task_type
         print(task_type)
 
-        cur_num_labels = y_train.shape[1]
-        cur_num_classes = [len(np.unique(y_train[:,i])) for i in range(cur_num_labels)]
 
         if is_tune_hyparams and not is_continue_train:
             map_hyparams = self.tune_hyparams(x_train, y_train, cur_num_classes) if task_type == 'multi_label_multi_classification' else {0: self.tune_hyparams_v2(x_train, y_train, cur_num_classes[0])}
@@ -697,16 +719,21 @@ class CatBoostCLS(ModelABC):
             else:
                 new_models = []
                 for target_idx in range(y_train.shape[1]):
-                    if not is_continue_train:
-                        model = CatBoostClassifier(**map_hyparams[target_idx])
+                    hyparams = {**map_hyparams[target_idx], "early_stopping_rounds": None, "use_best_model": False}
+                    model = CatBoostClassifier(**hyparams)
+                    if is_continue_train:
+                        model.fit(
+                            x_train,
+                            y_train[:, target_idx],
+                            init_model=self._models[target_idx]["model"],
+                            verbose=False
+                        )
                     else:
-                        model = self._models[target_idx]["model"]
-                    model.set_params(early_stopping_rounds=None, use_best_model=False)
-                    model.fit(
-                        x_train,
-                        y_train[:, target_idx],
-                        verbose=False
-                    )
+                        model.fit(
+                            x_train,
+                            y_train[:, target_idx],
+                            verbose=False
+                        )
                     new_models.append({"hyparams": map_hyparams[target_idx], "model": model})
                 self._models = new_models
         else:
@@ -730,16 +757,21 @@ class CatBoostCLS(ModelABC):
                     score_per_val.append(score)
                 self._models = [model_per_val[np.array(score_per_val).argmax()]]
             else:
-                if not is_continue_train:
-                    model = CatBoostClassifier(**map_hyparams[0])
+                hyparams = {**map_hyparams[0], "early_stopping_rounds": None, "use_best_model": False}
+                model = CatBoostClassifier(**hyparams)
+                if is_continue_train:
+                    model.fit(
+                        x_train,
+                        y_train,
+                        init_model=self._models[0]["model"],
+                        verbose=False
+                    )
                 else:
-                    model = self._models[0]["model"]
-                model.set_params(early_stopping_rounds=None, use_best_model=False)
-                model.fit(
-                    x_train,
-                    y_train,
-                    verbose=False
-                )
+                    model.fit(
+                        x_train,
+                        y_train,
+                        verbose=False
+                    )
                 self._models = [{"hyparams": map_hyparams[0], "model": model}]
         
         self._num_features = x_train.shape[1]
@@ -788,6 +820,7 @@ class CatBoostCLS(ModelABC):
             raise RuntimeError("Model has not been trained.")
         if x_test.shape[-1] != self._num_features:
             raise ValueError("The input dimensions do not match the trained model.")
+        self._warn_input_range(x_test)
         if self._task_type == 'multi_label_multi_classification':
             list_pred = [target_model["model"].predict(x_test) for target_model in self._models]
             list_pred = [i.squeeze(axis=1) if i.ndim == 2 and i.shape[1] == 1 else i for i in list_pred]
@@ -825,7 +858,8 @@ class CatBoostCLS(ModelABC):
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'catboost.{type}.{timestamp}')
         if type == "joblib":
-            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels,
+                         "data_stats": self._data_stats_for_save(features, labels)}, model_path)
         else:
             with export_dir(model_path) as model_path:
                 model_config_path = model_path / Path(f'model_config.json')
@@ -836,6 +870,7 @@ class CatBoostCLS(ModelABC):
                     "n_labels": self._num_labels,
                     "features": features,
                     "labels": labels,
+                    "data_stats": self._data_stats_for_save(features, labels),
                     "n_classes": self._num_classes,
                     "combination": True if self._task_type == 'multi_label_multi_classification' else False
                 }
@@ -875,6 +910,7 @@ class CatBoostCLS(ModelABC):
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
             self._load_variable_names(model_info)
+            self._load_data_stats(model_info)
             self._num_classes = model_info["num_classes"]
             self._task_type = model_info["task_type"]
             self._models = [{"hyparams": i, "model": j} for i, j in zip(model_info["model_hyparams_targets"], model_info["model_targets"])]

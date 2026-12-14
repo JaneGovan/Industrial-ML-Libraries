@@ -29,6 +29,9 @@ import numpy as np
 
 
 class RandomForestREG(ModelABC):
+
+    # 续训等价于仅用新数据重新拟合，统计量直接采用新训练数据
+    supports_continue_train: bool = False
     def __init__(
         self,
         checkpoint: str | Path = Path("checkpoints/regression/RF"),
@@ -110,6 +113,7 @@ class RandomForestREG(ModelABC):
             "num_labels": self._num_labels,
             "features": self.feature_names,
             "labels": self.label_names,
+            "data_stats": self._data_stats,
             "task_type": self._task_type,
             "model": self._model,
             "model_hyparams": self.model_params
@@ -170,6 +174,7 @@ class RandomForestREG(ModelABC):
     
     def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         features, labels = self._record_variable_names(x_train, y_train, features, labels)
+        self._record_data_stats(x_train, y_train)
         if y_train.ndim == 1:
             y_train = y_train.reshape(-1, 1)
         if not self._fitted:
@@ -260,6 +265,7 @@ class RandomForestREG(ModelABC):
             raise RuntimeError("Model has not been trained.")
         if x_test.shape[-1] != self._num_features:
             raise ValueError("The input dimensions do not match the trained model.")
+        self._warn_input_range(x_test)
         y_pred = self._model.predict(x_test)
         return y_pred
         
@@ -289,7 +295,8 @@ class RandomForestREG(ModelABC):
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'rf.{type}.{timestamp}')
         if type == "joblib":
-            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels,
+                         "data_stats": self._data_stats_for_save(features, labels)}, model_path)
         else:
             with export_dir(model_path) as model_path:
                 model_config_path = model_path / Path(f'model_config.json')
@@ -300,6 +307,7 @@ class RandomForestREG(ModelABC):
                     "n_labels": self._num_labels,
                     "features": features,
                     "labels": labels,
+                    "data_stats": self._data_stats_for_save(features, labels),
                     "combination": False,
                     "model": "rf.onnx"
                 }
@@ -325,6 +333,7 @@ class RandomForestREG(ModelABC):
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
             self._load_variable_names(model_info)
+            self._load_data_stats(model_info)
             self._model = model_info["model"]
             self.model_params = model_info["model_hyparams"]
             self._task_type = model_info["task_type"]
@@ -333,6 +342,9 @@ class RandomForestREG(ModelABC):
         
 
 class RandomForestCLS(ModelABC):
+
+    # 续训等价于仅用新数据重新拟合，统计量直接采用新训练数据
+    supports_continue_train: bool = False
     def __init__(
         self,
         checkpoint: str | Path = Path("checkpoints/classification/RF"),
@@ -394,6 +406,7 @@ class RandomForestCLS(ModelABC):
             "num_labels": self._num_labels,
             "features": self.feature_names,
             "labels": self.label_names,
+            "data_stats": self._data_stats,
             "num_classes": self._num_classes,
             "task_type": self._task_type,
             "model_targets": [i["model"] for i in self._models] if self._fitted else [],
@@ -539,6 +552,7 @@ class RandomForestCLS(ModelABC):
     
     def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         features, labels = self._record_variable_names(x_train, y_train, features, labels)
+        self._record_data_stats(x_train, y_train)
         if y_train.ndim == 1:
             y_train = y_train.reshape(-1, 1)
         if not self._fitted:
@@ -674,6 +688,7 @@ class RandomForestCLS(ModelABC):
             raise RuntimeError("Model has not been trained.")
         if x_test.shape[-1] != self._num_features:
             raise ValueError("The input dimensions do not match the trained model.")
+        self._warn_input_range(x_test)
         if self._task_type == 'multi_label_multi_classification':
             list_pred = [target_model["model"].predict(x_test) for target_model in self._models]
             y_pred = np.stack(list_pred, axis=-1)
@@ -707,7 +722,8 @@ class RandomForestCLS(ModelABC):
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'rf.{type}.{timestamp}')
         if type == "joblib":
-            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels,
+                         "data_stats": self._data_stats_for_save(features, labels)}, model_path)
         else:
             with export_dir(model_path) as model_path:
                 model_config_path = model_path / Path(f'model_config.json')
@@ -718,6 +734,7 @@ class RandomForestCLS(ModelABC):
                     "n_labels": self._num_labels,
                     "features": features,
                     "labels": labels,
+                    "data_stats": self._data_stats_for_save(features, labels),
                     "n_classes": self._num_classes,
                     "combination": True if self._task_type == 'multi_label_multi_classification' else False
                 }
@@ -755,6 +772,7 @@ class RandomForestCLS(ModelABC):
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
             self._load_variable_names(model_info)
+            self._load_data_stats(model_info)
             self._models = [{"hyparams": i, "model": j} for i, j in zip(model_info["model_hyparams_targets"], model_info["model_targets"])]
             self._num_classes = model_info["num_classes"]
             self._task_type = model_info["task_type"]

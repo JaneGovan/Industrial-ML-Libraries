@@ -1,5 +1,46 @@
 # Industrial-ML-Libraries
 
+## 训练数据统计量与越界风险警告
+
+`models/` 下所有模型在 `train(x_train, y_train, features=..., labels=...)` 时记录每个特征、每个目标的
+`min / max / mean / std / median / mode`（众数，并列时取数值较小者，另附出现次数 `mode_count`），
+并随 `save_model()` 一起落盘：
+
+* joblib 模型文件的 `data_stats` 字段
+* ONNX 导出目录 `model_config.json` 的 `data_stats` 字段
+
+推理时 `predict(x_test)` 会比对训练区间，**超出范畴只告警、不中断推理**（仍返回预测值）：
+
+```python
+import warnings
+from models import XGBoostREG
+
+model = XGBoostREG()
+model.train(x_train, y_train, features=["Fe3+", "ORP"], labels=["正面蚀刻速率"])
+model.save_model("checkpoints/xgb.joblib")          # data_stats 一并写入
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    y_pred = model.predict(x_new)                    # 越界时发 OutOfRangeWarning
+print([str(w.message) for w in caught])              # 越界变量与训练区间
+print(model.range_warnings)                          # 逐列明细：越界样本数、极端值
+print(model.data_stats["features"][0])               # {'name','min','max','mean','std','median','mode','mode_count',...}
+```
+
+要点：
+
+* 警告类型为 `models.model_base.OutOfRangeWarning`（继承 `UserWarning`），可用 `warnings.filterwarnings` 屏蔽。
+* 告警文案只列越界变量与区间（内容稳定，`warnings` 模块会自动去重，批量推理不刷屏）；逐列的越界样本数与极端值记录在 `model.range_warnings`，每次 `predict()` 覆盖为最近一次结果。
+* `min / max` 向区间**外**取整并带浮点容差，训练数据自身的取值不会被误判为越界。
+* 续训策略由类属性 `supports_continue_train` 决定：
+  * `False`（16 个模型）：框架二次 `fit()` 等价于用新数据整体重训（实测除 CatBoost 外皆如此），
+    因此**直接采用新训练数据的统计**，`data_stats` 与模型真实认知保持一致。
+  * `True`（`CatBoostREG` / `CatBoostCLS`，续训走 `init_model` 真增量）：在原有统计上合并——
+    `min / max` 取并集（新数据越界即扩展），`mean / std` 按样本数精确合并，
+    `median / mode` 为按样本数加权的近似值，`mode_count` 是下界估计。
+    若本批数据已覆盖历史区间（视为全量重训），则改用本批统计，避免重复累加。
+* 读取不含 `data_stats` 的旧模型文件不会报错，只是跳过越界检查。
+
 ## 过程控制变量推荐 `process_parameter_optimization.py`
 
 在已有多标签回归模型（`models/`）之上做反向求解：给定 **目标变量的期望值或范围**，搜索出 **需要推荐的过程控制变量（features）取值**；未被选中的控制变量按指定值（或历史中位数）固定。

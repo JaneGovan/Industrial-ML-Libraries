@@ -32,6 +32,9 @@ import numpy as np
 
 
 class LinearRegressionModel(ModelABC):
+
+    # 续训等价于仅用新数据重新拟合，统计量直接采用新训练数据
+    supports_continue_train: bool = False
     def __init__(
         self,
         checkpoint: str | Path = Path("checkpoints/regression/Linear"),
@@ -76,6 +79,7 @@ class LinearRegressionModel(ModelABC):
             "num_labels": self._num_labels,
             "features": self.feature_names,
             "labels": self.label_names,
+            "data_stats": self._data_stats,
             "task_type": self._task_type,
             "model": self._model,
             "model_hyparams": self.model_params
@@ -115,6 +119,7 @@ class LinearRegressionModel(ModelABC):
     
     def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         features, labels = self._record_variable_names(x_train, y_train, features, labels)
+        self._record_data_stats(x_train, y_train)
         if y_train.ndim == 1:
             y_train = y_train.reshape(-1, 1)
         if not self._fitted:
@@ -205,6 +210,7 @@ class LinearRegressionModel(ModelABC):
             raise RuntimeError("Model has not been trained.")
         if x_test.shape[-1] != self._num_features:
             raise ValueError("The input dimensions do not match the trained model.")
+        self._warn_input_range(x_test)
         y_pred = self._model.predict(x_test)
         return y_pred
         
@@ -234,7 +240,8 @@ class LinearRegressionModel(ModelABC):
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'linear.{type}.{timestamp}')
         if type == "joblib":
-            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels,
+                         "data_stats": self._data_stats_for_save(features, labels)}, model_path)
         else:
             with export_dir(model_path) as model_path:
                 model_config_path = model_path / Path(f'model_config.json')
@@ -245,6 +252,7 @@ class LinearRegressionModel(ModelABC):
                     "n_labels": self._num_labels,
                     "features": features,
                     "labels": labels,
+                    "data_stats": self._data_stats_for_save(features, labels),
                     "combination": False,
                     "model": "linear.onnx"
                 }
@@ -270,6 +278,7 @@ class LinearRegressionModel(ModelABC):
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
             self._load_variable_names(model_info)
+            self._load_data_stats(model_info)
             self._model = model_info["model"]
             self.model_params = model_info["model_hyparams"]
             self._task_type = model_info["task_type"]
@@ -278,6 +287,9 @@ class LinearRegressionModel(ModelABC):
 
 
 class LogisticRegressionModel(ModelABC):
+
+    # 续训等价于仅用新数据重新拟合，统计量直接采用新训练数据
+    supports_continue_train: bool = False
     def __init__(
         self,
         checkpoint: str | Path=Path("checkpoints/classification/Logistic"),
@@ -346,6 +358,7 @@ class LogisticRegressionModel(ModelABC):
             "num_labels": self._num_labels,
             "features": self.feature_names,
             "labels": self.label_names,
+            "data_stats": self._data_stats,
             "num_classes": self._num_classes,
             "model_targets": [i["model"] for i in self._models] if self._fitted else [],
             "model_hyparams_targets": [i["hyparams"] for i in self._models] if self._fitted else []
@@ -487,8 +500,11 @@ class LogisticRegressionModel(ModelABC):
 
     def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         features, labels = self._record_variable_names(x_train, y_train, features, labels)
+        self._record_data_stats(x_train, y_train)
         if y_train.ndim == 1:
              y_train = y_train.reshape(-1, 1)
+        cur_num_labels = y_train.shape[1]
+        cur_num_classes = [len(np.unique(y_train[:, i])) for i in range(cur_num_labels)]
         if not self._fitted:
             self._models = []
             self._num_features = 0
@@ -516,8 +532,6 @@ class LogisticRegressionModel(ModelABC):
             task_type = self._task_type
         print(task_type)
 
-        cur_num_labels = y_train.shape[1]
-        cur_num_classes = [len(np.unique(y_train[:,i])) for i in range(cur_num_labels)]
 
         
         if is_tune_hyparams and not is_continue_train:
@@ -634,6 +648,7 @@ class LogisticRegressionModel(ModelABC):
             raise RuntimeError("Model has not been trained.")
         if x_test.shape[-1] != self._num_features:
             raise ValueError("The input dimensions do not match the trained model.")
+        self._warn_input_range(x_test)
         if self._task_type in {'multi_label_multi_classification', 'multi_label_binary_classification'}:
             list_pred = [target_model["model"].predict(x_test) for target_model in self._models]
             y_pred = np.stack(list_pred, axis=-1)
@@ -667,7 +682,8 @@ class LogisticRegressionModel(ModelABC):
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'logistic.{type}.{timestamp}')
         if type == "joblib":
-            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels,
+                         "data_stats": self._data_stats_for_save(features, labels)}, model_path)
         else:
             with export_dir(model_path) as model_path:
                 model_config_path = model_path / Path(f'model_config.json')
@@ -678,6 +694,7 @@ class LogisticRegressionModel(ModelABC):
                     "n_labels": self._num_labels,
                     "features": features,
                     "labels": labels,
+                    "data_stats": self._data_stats_for_save(features, labels),
                     "n_classes": self._num_classes,
                     "combination": True if self._task_type in {'multi_label_multi_classification', 'multi_label_binary_classification'} else False
                 }
@@ -715,6 +732,7 @@ class LogisticRegressionModel(ModelABC):
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
             self._load_variable_names(model_info)
+            self._load_data_stats(model_info)
             self._num_classes = model_info["num_classes"]
             self._task_type = model_info["task_type"]
             self._models = [{"hyparams": i, "model": j} for i, j in zip(model_info["model_hyparams_targets"], model_info["model_targets"])]
@@ -723,6 +741,9 @@ class LogisticRegressionModel(ModelABC):
 
 
 class RidgeREG(ModelABC):
+
+    # 续训等价于仅用新数据重新拟合，统计量直接采用新训练数据
+    supports_continue_train: bool = False
     def __init__(
         self,
         checkpoint: str | Path = Path("checkpoints/regression/Ridge"),
@@ -780,6 +801,7 @@ class RidgeREG(ModelABC):
             "num_labels": self._num_labels,
             "features": self.feature_names,
             "labels": self.label_names,
+            "data_stats": self._data_stats,
             "task_type": self._task_type,
             "model": self._model,
             "model_hyparams": self.model_params
@@ -830,6 +852,7 @@ class RidgeREG(ModelABC):
     
     def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         features, labels = self._record_variable_names(x_train, y_train, features, labels)
+        self._record_data_stats(x_train, y_train)
         if y_train.ndim == 1:
             y_train = y_train.reshape(-1, 1)
         if not self._fitted:
@@ -920,6 +943,7 @@ class RidgeREG(ModelABC):
             raise RuntimeError("Model has not been trained.")
         if x_test.shape[-1] != self._num_features:
             raise ValueError("The input dimensions do not match the trained model.")
+        self._warn_input_range(x_test)
         y_pred = self._model.predict(x_test)
         return y_pred
         
@@ -949,7 +973,8 @@ class RidgeREG(ModelABC):
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'ridge.{type}.{timestamp}')
         if type == "joblib":
-            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels,
+                         "data_stats": self._data_stats_for_save(features, labels)}, model_path)
         else:
             with export_dir(model_path) as model_path:
                 model_config_path = model_path / Path(f'model_config.json')
@@ -960,6 +985,7 @@ class RidgeREG(ModelABC):
                     "n_labels": self._num_labels,
                     "features": features,
                     "labels": labels,
+                    "data_stats": self._data_stats_for_save(features, labels),
                     "combination": False,
                     "model": "ridge.onnx"
                 }
@@ -985,6 +1011,7 @@ class RidgeREG(ModelABC):
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
             self._load_variable_names(model_info)
+            self._load_data_stats(model_info)
             self._model = model_info["model"]
             self.model_params = model_info["model_hyparams"]
             self._task_type = model_info["task_type"]
@@ -993,6 +1020,9 @@ class RidgeREG(ModelABC):
 
 
 class RidgeCLS(ModelABC):
+
+    # 续训等价于仅用新数据重新拟合，统计量直接采用新训练数据
+    supports_continue_train: bool = False
     def __init__(
         self,
         checkpoint: str | Path = Path("checkpoints/classification/Ridge"),
@@ -1040,6 +1070,7 @@ class RidgeCLS(ModelABC):
             "num_labels": self._num_labels,
             "features": self.feature_names,
             "labels": self.label_names,
+            "data_stats": self._data_stats,
             "num_classes": self._num_classes,
             "task_type": self._task_type,
             "model_targets": [i["model"] for i in self._models] if self._fitted else [],
@@ -1166,6 +1197,7 @@ class RidgeCLS(ModelABC):
     
     def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         features, labels = self._record_variable_names(x_train, y_train, features, labels)
+        self._record_data_stats(x_train, y_train)
         if y_train.ndim == 1:
             y_train = y_train.reshape(-1, 1)
         if not self._fitted:
@@ -1303,6 +1335,7 @@ class RidgeCLS(ModelABC):
             raise RuntimeError("Model has not been trained.")
         if x_test.shape[-1] != self._num_features:
             raise ValueError("The input dimensions do not match the trained model.")
+        self._warn_input_range(x_test)
         if self._task_type == 'multi_label_multi_classification':
             list_pred = [target_model["model"].predict(x_test) for target_model in self._models]
             y_pred = np.stack(list_pred, axis=-1)
@@ -1336,7 +1369,8 @@ class RidgeCLS(ModelABC):
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'ridge.{type}.{timestamp}')
         if type == "joblib":
-            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels,
+                         "data_stats": self._data_stats_for_save(features, labels)}, model_path)
         else:
             with export_dir(model_path) as model_path:
                 model_config_path = model_path / Path(f'model_config.json')
@@ -1347,6 +1381,7 @@ class RidgeCLS(ModelABC):
                     "n_labels": self._num_labels,
                     "features": features,
                     "labels": labels,
+                    "data_stats": self._data_stats_for_save(features, labels),
                     "n_classes": self._num_classes,
                     "combination": True if self._task_type == 'multi_label_multi_classification' else False
                 }
@@ -1384,6 +1419,7 @@ class RidgeCLS(ModelABC):
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
             self._load_variable_names(model_info)
+            self._load_data_stats(model_info)
             self._models = [{"hyparams": i, "model": j} for i, j in zip(model_info["model_hyparams_targets"], model_info["model_targets"])]
             self._num_classes = model_info["num_classes"]
             self._task_type = model_info["task_type"]
@@ -1392,6 +1428,9 @@ class RidgeCLS(ModelABC):
 
 
 class BayesianRidgeModel(ModelABC):
+
+    # 续训等价于仅用新数据重新拟合，统计量直接采用新训练数据
+    supports_continue_train: bool = False
     def __init__(
         self,
         checkpoint: str | Path=Path("checkpoints/regression/BayesianRidge"),
@@ -1453,10 +1492,12 @@ class BayesianRidgeModel(ModelABC):
     def model_info(self):
         return {
             "is_fitted": self._fitted,
+            "task_type": self._task_type,
             "num_features": self._num_features,
             "num_labels": self._num_labels,
             "features": self.feature_names,
             "labels": self.label_names,
+            "data_stats": self._data_stats,
             "model_targets": [i["model"] for i in self._models] if self._fitted else [],
             "model_hyparams_targets": [i["hyparams"] for i in self._models] if self._fitted else []
         }
@@ -1510,6 +1551,7 @@ class BayesianRidgeModel(ModelABC):
                             
     def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         features, labels = self._record_variable_names(x_train, y_train, features, labels)
+        self._record_data_stats(x_train, y_train)
         if y_train.ndim == 1:
             y_train = y_train.reshape(-1, 1)
         if not self._fitted:
@@ -1607,6 +1649,7 @@ class BayesianRidgeModel(ModelABC):
             raise RuntimeError("Model has not been trained.")
         if x_test.shape[-1] != self._num_features:
             raise ValueError("The input dimensions do not match the trained model.")
+        self._warn_input_range(x_test)
         list_pred = [target_model["model"].predict(x_test) for target_model in self._models]
         y_pred = np.stack(list_pred, axis=-1)
         return y_pred
@@ -1637,7 +1680,8 @@ class BayesianRidgeModel(ModelABC):
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'bayesian_ridge.{type}.{timestamp}')
         if type == "joblib":
-            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels,
+                         "data_stats": self._data_stats_for_save(features, labels)}, model_path)
         else:
             with export_dir(model_path) as model_path:
                 model_config_path = model_path / Path(f'model_config.json')
@@ -1648,6 +1692,7 @@ class BayesianRidgeModel(ModelABC):
                     "n_labels": self._num_labels,
                     "features": features,
                     "labels": labels,
+                    "data_stats": self._data_stats_for_save(features, labels),
                     "combination": True if self._task_type == 'multi_target_regression' else False
                 }
                 onnx_target_stems = onnx_model_stems("bayesian_ridge", labels)
@@ -1684,6 +1729,7 @@ class BayesianRidgeModel(ModelABC):
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
             self._load_variable_names(model_info)
+            self._load_data_stats(model_info)
             self._task_type = model_info["task_type"]
             self._models = [{"hyparams": i, "model": j} for i, j in zip(model_info["model_hyparams_targets"], model_info["model_targets"])]
         else:
@@ -1691,6 +1737,9 @@ class BayesianRidgeModel(ModelABC):
 
 
 class ElasticNetModel(ModelABC):
+
+    # 续训等价于仅用新数据重新拟合，统计量直接采用新训练数据
+    supports_continue_train: bool = False
     def __init__(
         self,
         checkpoint: str | Path = Path("checkpoints/regression/ElasticNet"),
@@ -1753,6 +1802,7 @@ class ElasticNetModel(ModelABC):
             "num_labels": self._num_labels,
             "features": self.feature_names,
             "labels": self.label_names,
+            "data_stats": self._data_stats,
             "task_type": self._task_type,
             "model": self._model,
             "model_hyparams": self.model_params
@@ -1798,6 +1848,7 @@ class ElasticNetModel(ModelABC):
     
     def train(self, x_train: np.ndarray, y_train: np.ndarray, is_tune_hyparams: bool=False, is_cv: bool=False, is_save: bool=False, features: Optional[list[str]]=None, labels: Optional[list[str]]=None):
         features, labels = self._record_variable_names(x_train, y_train, features, labels)
+        self._record_data_stats(x_train, y_train)
         if y_train.ndim == 1:
             y_train = y_train.reshape(-1, 1)
         if not self._fitted:
@@ -1888,6 +1939,7 @@ class ElasticNetModel(ModelABC):
             raise RuntimeError("Model has not been trained.")
         if x_test.shape[-1] != self._num_features:
             raise ValueError("The input dimensions do not match the trained model.")
+        self._warn_input_range(x_test)
         y_pred = self._model.predict(x_test)
         return y_pred
         
@@ -1917,7 +1969,8 @@ class ElasticNetModel(ModelABC):
             timestamp = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
             model_path= self.checkpoint / Path(f'elastic.{type}.{timestamp}')
         if type == "joblib":
-            dump_joblib({**self.model_info, "features": features, "labels": labels}, model_path)
+            dump_joblib({**self.model_info, "features": features, "labels": labels,
+                         "data_stats": self._data_stats_for_save(features, labels)}, model_path)
         else:
             with export_dir(model_path) as model_path:
                 model_config_path = model_path / Path(f'model_config.json')
@@ -1928,6 +1981,7 @@ class ElasticNetModel(ModelABC):
                     "n_labels": self._num_labels,
                     "features": features,
                     "labels": labels,
+                    "data_stats": self._data_stats_for_save(features, labels),
                     "combination": False,
                     "model": "elastic.onnx"
                 }
@@ -1953,6 +2007,7 @@ class ElasticNetModel(ModelABC):
             self._num_features = model_info["num_features"]
             self._num_labels = model_info["num_labels"]
             self._load_variable_names(model_info)
+            self._load_data_stats(model_info)
             self._model = model_info["model"]
             self.model_params = model_info["model_hyparams"]
             self._task_type = model_info["task_type"]
